@@ -476,6 +476,40 @@
                         (is false (str error))))
              (p/finally done))))
 
+(deftest recycle-gc-on-graph-open-is-queued-for-sync-test
+  (async done
+         (let [repo "gc-on-open"
+               recycled-uuid #uuid "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+               opened-dbs (atom [(fake-storage-db) (fake-storage-db) (fake-storage-db)])
+               queued (atom [])
+               conn (d/conn-from-datoms (bootstrap-datoms) db-schema/schema)
+               _ (d/transact! conn [[:db/add [:block/uuid recycled-uuid] :logseq.property/deleted-at 0]])
+               datoms (vec (d/datoms @conn :eavt))]
+           (-> (restoring-worker-state
+                (fn []
+                  (platform/set-platform!
+                   (assoc-in (build-test-platform)
+                             [:sqlite :open-db]
+                             (fn [_opts]
+                               (let [opened-db (first @opened-dbs)]
+                                 (swap! opened-dbs subvec 1)
+                                 opened-db))))
+                  (p/with-redefs [shared-service/*master-client? (atom true)
+                                  shared-service/broadcast-to-clients! (fn [& _] nil)
+                                  db-listener/listen-db-changes! (fn [& _] nil)
+                                  db-sync/handle-local-tx! (fn [_repo tx-report]
+                                                             (swap! queued conj tx-report))]
+                    (p/let [_ ((get-thread-api :thread-api/create-or-open-db) repo {:datoms datoms})]
+                      (is (nil? (d/entity @(worker-state/get-datascript-conn repo)
+                                          [:block/uuid recycled-uuid])))
+                      (is (= [:recycle-delete-permanently]
+                             (mapv (comp :outliner-op :tx-meta) @queued))
+                          "The server only learns about the deletion from the queued tx")
+                      (db-core/close-db! repo)))))
+               (p/catch (fn [error]
+                          (is false (str error))))
+               (p/finally done)))))
+
 (deftest db-core-registers-db-sync-thread-apis
   (let [api-map @thread-api/*thread-apis]
     (is (contains? api-map :thread-api/set-db-sync-config))

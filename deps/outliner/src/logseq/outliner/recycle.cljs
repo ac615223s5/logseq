@@ -309,7 +309,7 @@
       (ldb/transact! conn tx-data {:outliner-op :recycle-delete-permanently})
       true)))
 
-(defn- gc-tx-data
+(defn- expired-roots
   [db {:keys [now-ms] :or {now-ms (common-util/time-ms)}}]
   (let [cutoff (- now-ms retention-ms)]
     (->>
@@ -320,18 +320,34 @@
             [(<= ?deleted-at ?cutoff)]]
           db cutoff)
      (map #(d/entity db %))
-     (filter recycled?)
-     (mapcat (fn [entity]
-               (if (ldb/page? entity)
-                 (map (fn [id] [:db/retractEntity id]) (page-tree-ids db entity))
-                 (map (fn [node] [:db/retractEntity (:db/id node)]) (block-subtree db entity)))))
-     distinct
-     seq
-     (with-delete-cleanup-tx db))))
+     (filter recycled?))))
+
+(defn- gc-tx-data
+  [db roots]
+  (->> roots
+       (mapcat (fn [entity]
+                 (if (ldb/page? entity)
+                   (map (fn [id] [:db/retractEntity id]) (page-tree-ids db entity))
+                   (map (fn [node] [:db/retractEntity (:db/id node)]) (block-subtree db entity)))))
+       distinct
+       seq
+       (with-delete-cleanup-tx db)))
 
 (defn ^:api gc!
+  "Permanently deletes what was recycled longer ago than the retention period.
+  Returns the tx-report, or nil when nothing expired.
+
+  The deletion syncs like one the user makes: the server never collects
+  expired blocks itself, so an unsent one leaves it with blocks this graph no
+  longer has. Recording the semantic op lets a rebase skip a root that another
+  client restored or deleted meanwhile."
   [conn opts]
-  (when-let [tx-data (seq (gc-tx-data @conn opts))]
-    (ldb/transact! conn tx-data {:outliner-op :recycle-gc
-                                 :persist-op? false})
-    true))
+  (let [db @conn
+        roots (expired-roots db opts)]
+    (when-let [tx-data (seq (gc-tx-data db roots))]
+      (ldb/transact! conn tx-data
+                     {:outliner-op :recycle-delete-permanently
+                      :outliner-ops (mapv (fn [root]
+                                            [:recycle-delete-permanently [(:block/uuid root)]])
+                                          roots)
+                      :gen-undo-ops? false}))))
