@@ -878,8 +878,12 @@
                         (if migrate-result
                           (<handle-migrate-result-local-txs! repo migrate-result)
                           (maybe-enqueue-built-in-sync-repair! repo conn migrate-result initial-data-exists?))))]
+            ;; No listener is attached yet, so the deletion is queued for sync
+            ;; and removed from the search index here.
             (when-not sync-download-graph?
-              (transaction-handler/maybe-run-recycle-gc! conn))
+              (when-let [gc-tx-report (transaction-handler/maybe-run-recycle-gc! conn)]
+                (db-sync/handle-local-tx! repo gc-tx-report)
+                (db-listener/listen-db-changes :search {:repo repo} gc-tx-report)))
 
             (when initial-tx-report
               (db-sync/handle-local-tx! repo initial-tx-report))

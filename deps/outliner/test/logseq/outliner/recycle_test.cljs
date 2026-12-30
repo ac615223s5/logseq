@@ -163,7 +163,7 @@
       (ldb/transact! conn
                      (recycle/recycle-page-tx-data @conn page {:now-ms 0})
                      {:outliner-op :delete-page}))
-    (is (true? (recycle/gc! conn {:now-ms (* 31 24 3600 1000)})))
+    (is (some? (recycle/gc! conn {:now-ms (* 31 24 3600 1000)})))
     (is (nil? (d/entity @conn target-id)))
     (is (nil? (d/entity @conn value-id)))
     (is (some? (d/entity @conn (:db/id outer))))

@@ -28,16 +28,19 @@
     [:delete-blocks]})
 
 (defn maybe-run-recycle-gc!
+  "Runs the recycle gc when it is due. Returns the tx-report of the deletion,
+  or nil when nothing was deleted."
   [conn]
   (let [now (common-util/time-ms)
         last-gc-at (:kv/value (d/entity @conn recycle-gc-kv))]
     (when (or (not (number? last-gc-at))
               (> (- now last-gc-at) outliner-recycle/gc-interval-ms))
-      (outliner-recycle/gc! conn {:now-ms now})
-      (ldb/transact! conn [{:db/ident recycle-gc-kv
-                            :kv/value now}]
-                     {:persist-op? false
-                      :skip-validate-db? true}))))
+      (let [tx-report (outliner-recycle/gc! conn {:now-ms now})]
+        (ldb/transact! conn [{:db/ident recycle-gc-kv
+                              :kv/value now}]
+                       {:persist-op? false
+                        :skip-validate-db? true})
+        tx-report))))
 
 (def-thread-api :thread-api/set-context
   [context]

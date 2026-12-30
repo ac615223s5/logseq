@@ -2986,6 +2986,69 @@
           (is (= (:max-tx @conn)
                  (client-op/get-local-checksum-covered-tx test-repo))))))))
 
+(def ^:private expired-gc-now-ms (* 31 24 3600 1000))
+
+(defn- recycle-parent-long-ago!
+  [conn parent]
+  (ldb/transact! conn
+                 (outliner-recycle/recycle-blocks-tx-data @conn [parent] {:now-ms 0})
+                 {:outliner-op :delete-blocks}))
+
+(defn- upload-pending-to-server!
+  [conn server-conn]
+  (let [{:keys [tx-entries]} (sync-apply/prepare-upload-tx-entries
+                              conn (sync-apply/pending-txs test-repo))]
+    (doseq [{:keys [tx-data outliner-op]} tx-entries]
+      (#'sync-handler/apply-tx-entry! server-conn
+                                      {:tx (sqlite-util/write-transit-str tx-data)
+                                       :outliner-op outliner-op}))
+    (sync-apply/mark-pending-txs-false! test-repo (mapv :tx-id tx-entries))))
+
+(deftest recycle-gc-keeps-server-in-sync-test
+  (testing "permanently deleting expired recycled blocks reaches the server (issue 29)"
+    (let [{:keys [conn client-ops-conn parent child1]} (mark-graph-remote! (setup-parent-child))
+          parent-uuid (:block/uuid parent)
+          child-uuid (:block/uuid child1)]
+      (recycle-parent-long-ago! conn parent)
+      (let [server-conn (d/conn-from-db @conn)]
+        (with-datascript-conns conn client-ops-conn
+          (fn []
+            (outliner-recycle/gc! conn {:now-ms expired-gc-now-ms})
+            (is (nil? (d/entity @conn [:block/uuid parent-uuid])))
+            (is (= [:recycle-delete-permanently]
+                   (mapv :outliner-op (sync-apply/pending-txs test-repo))))
+            (upload-pending-to-server! conn server-conn)
+            (is (nil? (d/entity @server-conn [:block/uuid parent-uuid])))
+            (is (nil? (d/entity @server-conn [:block/uuid child-uuid])))
+            (is (= (sync-checksum/recompute-checksum @conn)
+                   (sync-checksum/recompute-checksum @server-conn)))))))))
+
+(deftest rebased-recycle-gc-keeps-remotely-restored-block-test
+  (testing "a pending recycle gc does not delete a block another client restored meanwhile"
+    (let [{:keys [conn client-ops-conn parent]} (mark-graph-remote! (setup-parent-child))
+          parent-uuid (:block/uuid parent)]
+      (recycle-parent-long-ago! conn parent)
+      (let [server-conn (d/conn-from-db @conn)
+            restore-report (d/with @conn (outliner-recycle/restore-tx-data
+                                          @conn (d/entity @conn [:block/uuid parent-uuid])))
+            remote-tx-data (vec (db-normalize/normalize-tx-data
+                                 (:db-after restore-report)
+                                 (:db-before restore-report)
+                                 (:tx-data restore-report)))]
+        (with-datascript-conns conn client-ops-conn
+          (fn []
+            (outliner-recycle/gc! conn {:now-ms expired-gc-now-ms})
+            (is (= 1 (count (sync-apply/pending-txs test-repo))))
+            (#'sync-handler/apply-tx-entry! server-conn
+                                            {:tx (sqlite-util/write-transit-str remote-tx-data)
+                                             :outliner-op :restore-recycled})
+            (sync-apply/apply-remote-tx! test-repo nil remote-tx-data)
+            (is (some? (d/entity @conn [:block/uuid parent-uuid])))
+            (is (false? (ldb/recycled? (d/entity @conn [:block/uuid parent-uuid]))))
+            (is (empty? (sync-apply/pending-txs test-repo)))
+            (is (= (sync-checksum/recompute-checksum @conn)
+                   (sync-checksum/recompute-checksum @server-conn)))))))))
+
 (deftest upload-after-local-edits-stores-and-sends-full-checksum-test
   (async done
          (let [{:keys [conn client-ops-conn parent]} (setup-parent-child)
